@@ -78,6 +78,7 @@ struct PlannerParams {
   double spanRatioLo = 0.7, spanRatioHi = 1.4;  // span 数迟滞
   // ---- 校验 ----
   double checkStep = -1;      // 校验采样步长（物理），<0 自动 = 0.1*spanLength
+  double maxDetourRatio = 3.0;  // 剩余航路 <= ratio*起终点直达距离 + 2*spanLength；<=0 关闭
   // ---- 前端引导段（让初值满足起点航向）----
   double leadLength = -1;     // <0 自动 = 1/kappaMax
   // ---- 跟踪参考（前视点选取）----
@@ -173,14 +174,41 @@ class SphereTrajPlanner {
     Problem pb = makeProblem(M, start, goal_, LU);
     const std::vector<Vec3> P0 = fitCtrl(M, pts, start.p, goal_.p);
     std::vector<double> x = toVars(pb.bd, P0, 0.3 * LU / (3.0 * M));
-    SolveOut so = solve(pb, x, prm_.lbfgsFull);
-    Validation v = validate(so.sp, 0.0);
-    for (int retry = 0; retry < 2 && !v.ok; ++retry) {  // 加大障碍权重再解
-      pb.wO *= 10.0;
-      so = solve(pb, so.x, prm_.lbfgsFull);
-      v = validate(so.sp, 0.0);
+    SolveOut so, best;
+    Validation v, bestV;
+    bool haveValid = false;
+    int totalIters = 0, totalEvals = 0;
+    const int maxIter = std::max(1, prm_.lbfgsFull.maxIter);
+    for (int retry = 0; retry < 3; ++retry) {
+      int done = 0;
+      int chunk = 1;
+      while (done < maxIter) {
+        LbfgsParams lp = prm_.lbfgsFull;
+        lp.maxIter = std::min(chunk, maxIter - done);
+        so = solve(pb, x, lp);
+        x = so.x;
+        totalIters += so.res.iters;
+        totalEvals += so.res.evals;
+        v = validate(so.sp, 0.0);
+        if (!lengthOk(start, so.sp)) v.ok = false;
+        if (v.ok && (!haveValid || so.res.f < best.res.f)) {
+          best = so;
+          bestV = v;
+          haveValid = true;
+        }
+        done += lp.maxIter;
+        chunk = 25;
+      }
+      if (haveValid) break;
+      if (retry < 2) pb.wO *= 10.0;
     }
-    if (v.ok) {
+    if (haveValid) {
+      so = best;
+      v = bestV;
+    }
+    so.res.iters = totalIters;
+    so.res.evals = totalEvals;
+    if (haveValid) {
       curve_ = so.sp;
       lastU_ = 0.0;
       fillStats(st, so, v, M);
@@ -191,21 +219,26 @@ class SphereTrajPlanner {
       st.cost = so.res.f;
       st.valid = false;
       if (curve_.valid()) {
-        const Validation vKeep = validate(curve_, 0.0);
-        st.length = curve_.length();
-        st.minClearance = vKeep.minClearance;
-        st.maxKappa = vKeep.maxKappa;
-        st.spans = curve_.numSpans();
+        Validation vKeep = validate(curve_, 0.0);
+        if (!lengthOk(start, curve_)) vKeep.ok = false;
+        if (vKeep.ok) {
+          st.length = curve_.length();
+          st.minClearance = vKeep.minClearance;
+          st.maxKappa = vKeep.maxKappa;
+          st.spans = curve_.numSpans();
+        } else {
+          curve_ = SphereSpline{};
+        }
       }
     }
-    st.status = v.ok ? PlanStatus::Ok : PlanStatus::Failed;
+    st.status = haveValid ? PlanStatus::Ok : PlanStatus::Failed;
     st.solveMs = msSince(t0);
     return st;
   }
 
   // ---------------- 每个控制周期调用：拼接 + 热启动 + 优化 + 校验 ----------------
   // advanceDist：计算/通信延迟期间车辆预计前进的距离（物理），拼接点取在其前方。
-  // 到达终点前持续重规划（无近端冻结）；新解可行即接受（无同伦守卫）。
+  // 到达终点前持续重规划（无近端冻结）；新解可行且绕行长度合理才接受（无同伦守卫）。
   PlanStats replan(const SurfaceState& meas0, double advanceDist = 0.0) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!curve_.valid()) return planFromScratch(meas0);
@@ -244,15 +277,17 @@ class SphereTrajPlanner {
     std::vector<double> x = toVars(pb.bd, Pw, 0.3 * remU / (3.0 * M));
     // 3) 优化
     const SolveOut so = solve(pb, x, prm_.lbfgsReplan);
-    // 4) 校验：可行即接受
-    const Validation vNew = validate(so.sp, 0.0);
+    // 4) 校验：可行且剩余航路长度合理才接受
+    Validation vNew = validate(so.sp, 0.0);
+    if (!lengthOk(start, so.sp)) vNew.ok = false;
     fillStats(st, so, vNew, M);
     if (vNew.ok) {
       curve_ = so.sp;
       lastU_ = 0.0;
       st.status = PlanStatus::Ok;
     } else {
-      const Validation vOld = validate(old, u0);
+      Validation vOld = validate(old, u0);
+      if (!lengthOk(start, old, u0)) vOld.ok = false;
       if (vOld.ok) {
         st.status = PlanStatus::KeptPreviousInfeasible;
         describeRetained(st, old, vOld);
@@ -857,6 +892,15 @@ class SphereTrajPlanner {
   }
 
   // ======================= 杂项 =======================
+  bool lengthOk(const SurfaceState& start, const SphereSpline& sp, double u0 = 0.0) const {
+    if (!sp.valid()) return false;
+    if (prm_.maxDetourRatio <= 0.0) return true;
+    const double direct = prm_.R * angleBetween(start.p, goal_.p);
+    const double limit = prm_.maxDetourRatio * direct + 2.0 * prm_.spanLength;
+    const double remaining = sp.length() - sp.sOfU(u0);
+    return remaining <= limit;
+  }
+
   int chooseSpans(double remLen, int Mcur) const {
     const double ratio = remLen / (Mcur * prm_.spanLength);
     int M = Mcur;

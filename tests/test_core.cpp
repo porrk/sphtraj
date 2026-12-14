@@ -190,7 +190,7 @@ static void testBlockedReplan() {
   st = pl.replan(s0, 0.0);
   const auto v = pl.validate(pl.curve(), 0.0);
   CHECK(v.ok && (st.status == PlanStatus::Ok || st.status == PlanStatus::FrontEndReplan),
-        "阻塞后重规划 (无同伦守卫, 可行即接受)：status=%s, 新路径有效 (clr %.1f m)",
+        "阻塞后重规划 (无同伦守卫, 可行且长度合理才接受)：status=%s, 新路径有效 (clr %.1f m)",
         toString(st.status), v.minClearance);
 }
 
@@ -236,6 +236,32 @@ static void testRetainedStatsAndEmptyCurve() {
   CHECK(empty.samplePositions(0.0, 0.1).empty(), "空样条采样为空");
   const auto badVal = plBad.validate(empty, 0.0);
   CHECK(!badVal.ok, "空曲线校验为无效");
+}
+
+static void testDetourLimit() {
+  const Vec3 ps = fromLatLon(0, 0), pg = fromLatLon(0, 20);
+  const SurfaceState start{ps, headingFromAzimuth(ps, 270), 0.0};
+  auto make = [&](double ratio) {
+    PlannerParams p;
+    p.R = 1000.0;
+    p.kappaMax = 1.0 / 40.0;
+    p.spanLength = 10.0;
+    p.maxDetourRatio = ratio;
+    return p;
+  };
+  SphereTrajPlanner unlimited(make(0.0));
+  unlimited.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const PlanStats st = unlimited.planFromScratch(start);
+  CHECK(st.valid, "关闭绕行上限时反向起点规划有效 (len %.1f m)", st.length);
+
+  SphereTrajPlanner limited(make(1.0));
+  limited.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const PlanStats capped = limited.planFromScratch(start);
+  const double direct = 1000.0 * angleBetween(ps, pg);
+  CHECK(st.length > direct + 2.0 * limited.params().spanLength,
+        "测试航路确实超过长度门槛 (len %.1f, limit %.1f)", st.length,
+        direct + 2.0 * limited.params().spanLength);
+  CHECK(!capped.valid && !limited.hasPlan(), "超过直达距离比例的候选被拒绝");
 }
 
 // 曲率变化率软罚：解析梯度、有效性、无硬上限、平滑效果。
@@ -313,6 +339,7 @@ int main() {
   testPlannerBoundaryAndGradient();
   testBlockedReplan();
   testRetainedStatsAndEmptyCurve();
+  testDetourLimit();
   testCurvatureVariation();
   std::printf("\n%s (%d failures)\n", g_fail ? "SOME TESTS FAILED" : "ALL TESTS PASSED", g_fail);
   return g_fail ? 1 : 0;
