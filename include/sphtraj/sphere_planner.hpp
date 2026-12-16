@@ -48,8 +48,8 @@ struct Obstacle {
 struct PlannerParams {
   // ---- 几何 ----
   double R = 1.0;             // 球半径（物理单位）
-  double kappaMax = 1.0;      // 参考测地曲率（1/物理长度）。不是约束：仅作曲率罚项的
-                              // 归一化尺度与前端引导段长度 (leadLength 自动值) 的基准。
+  double kappaMax = 1.0;      // 曲率软罚归一化尺度（1/物理长度），不是硬约束；
+                              // <=0 时不按动态 r_min 归一化。leadLength 自动值仅在构造时确定。
   double spanLength = 0.1;    // 每个 knot span 期望弧长（物理）
   int minSpans = 4, maxSpans = 80;
   int quadNodes = 5;          // 每 span 的 Gauss-Legendre 节点数
@@ -89,7 +89,7 @@ struct PlannerParams {
     if (obsScale < 0) obsScale = 0.2 * spanLength;
     if (stitchPosTol < 0) stitchPosTol = 0.5 * spanLength;
     if (checkStep < 0) checkStep = 0.1 * spanLength;
-    if (leadLength < 0) leadLength = 1.0 / kappaMax;
+    if (leadLength < 0) leadLength = kappaMax > 0.0 ? 1.0 / kappaMax : spanLength;
     minSpans = std::max(minSpans, 3);
     maxSpans = std::max(maxSpans, minSpans);
   }
@@ -127,7 +127,7 @@ struct PlanStats {
   double cost = 0.0;
   double length = 0.0;          // 保留曲线的物理总长；没有保留曲线时为 0
   double minClearance = 0.0;    // 保留曲线受检段相对 radius+checkMargin 的间隔（物理）
-  double maxKappa = 0.0;        // 保留曲线受检段的最大物理曲率（统计上报，不设上限）
+  double maxKappa = 0.0;        // 保留曲线受检段的最大物理曲率（统计上报，不设硬上限）
   int spans = 0;
   bool stitched = false;
 };
@@ -145,6 +145,7 @@ class SphereTrajPlanner {
 
   void setObstacles(const std::vector<Obstacle>& obs) { obs_ = obs; }
   void addObstacle(const Obstacle& o) { obs_.push_back(o); }
+  void setKappaMax(double kappaMax) { prm_.kappaMax = std::max(0.0, kappaMax); }
   const std::vector<Obstacle>& obstacles() const { return obs_; }
   void setGoal(const SurfaceState& g) {
     goal_ = normalizeState(g);
@@ -156,22 +157,34 @@ class SphereTrajPlanner {
   const PlannerParams& params() const { return prm_; }
   double lastU() const { return lastU_; }
 
-  // ---------------- 从零规划：前端切线图 → 拟合 → 优化 → 校验 ----------------
+  // ---------------- 从零规划：大圆采样投影 → 拟合优化；失败时切线图兜底 ----------------
   PlanStats planFromScratch(const SurfaceState& start0) {
     const auto t0 = std::chrono::steady_clock::now();
     PlanStats st;
     if (!hasGoal_) return st;
     const SurfaceState start = normalizeState(start0);
     const double R = prm_.R;
-    std::vector<Vec3> poly;
-    if (!frontEnd(start, goal_, poly)) {
-      st.solveMs = msSince(t0);
-      return st;
-    }
-    const double LU = polylineLength(poly);
-    const int M = std::clamp(static_cast<int>(std::ceil(LU * R / prm_.spanLength)), prm_.minSpans, prm_.maxSpans);
-    const std::vector<Vec3> pts = resamplePolyline(poly, 4 * M + 1);
+    const double LU = std::max(angleBetween(start.p, goal_.p), 1e-9);
+    int M = std::clamp(static_cast<int>(std::ceil(LU * R / prm_.spanLength)),
+                       prm_.minSpans, prm_.maxSpans);
+    std::vector<Vec3> pts = resamplePolyline({start.p, goal_.p}, 4 * M + 1);
     Problem pb = makeProblem(M, start, goal_, LU);
+    for (int pass = 0; pass < 4; ++pass) {
+      for (Vec3& p : pts) {
+        for (const CapOpt& cap : pb.caps) {
+          const Vec3 center = cap.n;
+          const double dot = p.dot(center);
+          if (dot < cap.cosr) continue;
+          Vec3 tangent = p - center * dot;
+          if (tangent.squaredNorm() < 1e-18) {
+            const Vec3 along = goal_.p - start.p;
+            tangent = along - center * along.dot(center);
+          }
+          if (tangent.squaredNorm() < 1e-18) continue;
+          p = center * cap.cosr + tangent.normalized() * cap.sinr;
+        }
+      }
+    }
     const std::vector<Vec3> P0 = fitCtrl(M, pts, start.p, goal_.p);
     std::vector<double> x = toVars(pb.bd, P0, 0.3 * LU / (3.0 * M));
     SolveOut so, best;
@@ -202,6 +215,44 @@ class SphereTrajPlanner {
       if (haveValid) break;
       if (retry < 2) pb.wO *= 10.0;
     }
+    if (!haveValid) {
+      std::vector<Vec3> poly;
+      if (frontEnd(start, goal_, poly)) {
+        const double fallbackLU = polylineLength(poly);
+        const int fallbackM = std::clamp(static_cast<int>(std::ceil(fallbackLU * R / prm_.spanLength)),
+                                         prm_.minSpans, prm_.maxSpans);
+        const std::vector<Vec3> fallbackPts = resamplePolyline(poly, 4 * fallbackM + 1);
+        Problem fallbackPb = makeProblem(fallbackM, start, goal_, fallbackLU);
+        const std::vector<Vec3> fallbackP0 = fitCtrl(fallbackM, fallbackPts, start.p, goal_.p);
+        x = toVars(fallbackPb.bd, fallbackP0, 0.3 * fallbackLU / (3.0 * fallbackM));
+        for (int retry = 0; retry < 3; ++retry) {
+          int done = 0;
+          int chunk = 1;
+          while (done < maxIter) {
+            LbfgsParams lp = prm_.lbfgsFull;
+            lp.maxIter = std::min(chunk, maxIter - done);
+            so = solve(fallbackPb, x, lp);
+            x = so.x;
+            totalIters += so.res.iters;
+            totalEvals += so.res.evals;
+            v = validate(so.sp, 0.0);
+            if (!lengthOk(start, so.sp)) v.ok = false;
+            if (v.ok && (!haveValid || so.res.f < best.res.f)) {
+              best = so;
+              bestV = v;
+              haveValid = true;
+            }
+            done += lp.maxIter;
+            chunk = 25;
+          }
+          if (haveValid) {
+            M = fallbackM;
+            break;
+          }
+          if (retry < 2) fallbackPb.wO *= 10.0;
+        }
+      }
+    }
     if (haveValid) {
       so = best;
       v = bestV;
@@ -213,7 +264,6 @@ class SphereTrajPlanner {
       lastU_ = 0.0;
       fillStats(st, so, v, M);
     } else {
-      // 落选的曲线不写入 curve_。已有旧曲线时，几何量改记旧曲线，valid 仍表示本次没有采纳新解。
       st.iters = so.res.iters;
       st.evals = so.res.evals;
       st.cost = so.res.f;
@@ -340,7 +390,7 @@ class SphereTrajPlanner {
         }
       }
     }
-    v.ok = v.minClearance >= 0.0 && v.minCnorm > 0.2;  // maxKappa 仅统计上报（无曲率硬上限）
+    v.ok = v.minClearance >= 0.0 && v.minCnorm > 0.2;
     return v;
   }
 
@@ -724,7 +774,8 @@ class SphereTrajPlanner {
   }
 
   Problem makeProblem(int M, const SurfaceState& s, const SurfaceState& g, double LrefU) {
-    const double R = prm_.R, kapRefU = std::max(prm_.kappaMax * R, 1e-9);
+    const double R = prm_.R;
+    const double kapRefU = prm_.kappaMax > 0.0 ? std::max(prm_.kappaMax * R, 1e-9) : 1.0;
     Problem pb;
     Boundary& b = pb.bd;
     b.M = M;

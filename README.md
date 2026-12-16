@@ -1,6 +1,6 @@
 # sphtraj：球面中心投影 B 样条轨迹优化（方案 A）
 
-纯头文件 C++17 实现，**无第三方依赖**（自带精简 L-BFGS）。包含：切线图前端、B 样条后端优化、每周期重规划（拼接 + 热启动 + 异常绕行拒绝）、跟踪接口（弧长、最近点、前视点、球面纯追踪）。
+纯头文件 C++17 实现，**无第三方依赖**（自带精简 L-BFGS）。包含：大圆初值优先、切线图失败兜底、B 样条后端优化、每周期重规划（拼接 + 热启动 + 异常绕行拒绝）、跟踪接口（弧长、最近点、前视点、球面纯追踪）。
 
 ## 目录
 
@@ -11,7 +11,7 @@ include/sphtraj/
   lbfgs.hpp            精简 L-BFGS（弱 Wolfe 线搜索，带最大步长）
   sphere_spline.hpp    曲线 γ=c/|c|：几何闭式、弧长表、s<->u、最近点、纯追踪
   tangent_graph.hpp    前端：球面切线图 + Dijkstra
-  sphere_planner.hpp   后端：代价/解析梯度、拟合、重规划、校验、异常绕行拒绝
+  sphere_planner.hpp   后端：大圆初值、代价/解析梯度、拟合、重规划、校验
 examples/demo_replan.cpp  闭环仿真演示
 tests/test_core.cpp       自检（梯度、边界条件精确性、几何公式等）
 tools/plot_demo.py        画图
@@ -44,7 +44,7 @@ SphereTrajPlanner planner(prm);
 planner.setObstacles(obstacles);                  // {中心单位向量, 物理测地半径}
 planner.setGoal({pg, hg, 0.0});                   // 终点位置/航向/曲率
 planner.planFromScratch({p0, h0, kappa0});        // 初始化（前端 + 优化）
-planner.setKappaMax(1.0 / rMin);                  // 可选。freezeDistance / leadLength 仅构造时为自动值（<0）才随 1/kappaMax 更新
+planner.setKappaMax(1.0 / rMin);                  // 每周期更新曲率软罚归一化；不是硬上限
 
 // 每个控制周期：
 PlanStats st = planner.replan(state, v * latency);       // state = {p, h, 当前曲率}
@@ -66,7 +66,7 @@ auto g = c.geom(c.uOfS(s));                // 弧长 s 处的位置 g.pos / 切�
 
 1. **起终点航向约束**：P0=ps, P1=ps+a_s·hs；P_{M+2}=pg, P_{M+1}=pg−a_g·hg。航向对任意 a_s, a_g>0 精确成立，测试中误差约 1e-15 rad。可选地固定 ℓs·P2 = 3a_s²κ0，使起点曲率等于车辆当前曲率，转向指令跨周期连续；终点曲率同理。末段沿到达航向的对齐段由 `goalLegLength` 拉长（见调参）。
 2. **最短**：能量项 E = M∫|γ'|²du/Lref² ≥ (L/Lref)²，取等号当且仅当匀速。因此它同时最小化长度，并使参数近似弧长参数化。
-3. **平滑**：曲线 C² 连续（曲率连续）。曲率上限以罚项实现（优化用 0.9·κmax，校验用 1.05·κmax）。另有弯曲能量正则，以及速度下限罚项（防尖点）。罚项样本除 Gauss-Legendre 点外，还包含每个节点和两个端点，避免端点处曲率尖峰漏检。
+3. **平滑与曲率正则**：曲线 C² 连续（曲率连续）。优化使用弯曲能量和曲率变化率软罚，动态 `kappaMax` 仅作归一化尺度，鼓励在贴近大圆的同时增大转弯半径；`validate()` 只硬校验禁飞区、退化和航程，不设曲率硬上限。另有速度下限罚项（防尖点），采样包含 Gauss-Legendre 点和节点。
 4. **重规划稳定与异常绕行限制**：
    - 拼接：误差小时，起点状态取自旧轨迹（含曲率），而不是噪声测量。
    - 热启动：旧轨迹剩余段按参数重采样，再用缓存的 Cholesky 做最小二乘拟合。
@@ -100,8 +100,9 @@ auto g = c.geom(c.uOfS(s));                // 弧长 s 处的位置 g.pos / 切�
 ## 调参建议
 
 - `spanLength`：约 1~1.5 倍转弯半径。过小会导致变量多、收敛慢；过大则曲率分辨率不足。每个 span 对应的角度应 ≲ 10°，保证 |c| 远离 0。
-- `wObs` / `wCurv`：默认 1e4 / 1e3（已归一化）。`planFromScratch` 分段检查优化候选并保留最低代价的可行解；全程无可行解时才将障碍权重 ×10 重试两次，避免最终迭代穿障掩盖早期可行候选。
+- `wObs` / `wBend` / `wKappaVar`：障碍罚、曲率幅值罚和曲率变化率罚。冷启动先用大圆初值和障碍梯度投影，分段检查并保留最低代价的可行解；仅失败时使用切线图兜底，碰撞超限时将障碍权重 ×10 重试两次。`wBend` 在 Python 配置中默认 0.1，增大可进一步压低曲率，但会增加绕飞和优化失败风险。
 - `maxDetourRatio`：剩余航路长度不得超过 `ratio × 起终点直达距离 + 2 × spanLength`，默认 3.0；<=0 关闭。用于拒绝异常大回环，不替代禁飞区校验。
+- `kappaMax`：每周期调用 `setKappaMax(1/r_min)` 更新曲率软罚归一化，不作硬上限。碰撞或航程校验无可行解时 `hasPlan()==false`，Python 侧回退到大圆参考。
 - `wProx`：调大更"稳"（相邻周期更一致），但对新障碍的反应更慢。
 - `lbfgsReplan.maxIter`：40 次以内通常足够；它也是最坏情况耗时的上限。
 - `checkStep`：校验采样步长，应小于最小障碍直径的一半，防止"穿隧"。

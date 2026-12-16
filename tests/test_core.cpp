@@ -241,30 +241,20 @@ static void testRetainedStatsAndEmptyCurve() {
 static void testDetourLimit() {
   const Vec3 ps = fromLatLon(0, 0), pg = fromLatLon(0, 20);
   const SurfaceState start{ps, headingFromAzimuth(ps, 270), 0.0};
-  auto make = [&](double ratio) {
-    PlannerParams p;
-    p.R = 1000.0;
-    p.kappaMax = 1.0 / 40.0;
-    p.spanLength = 10.0;
-    p.maxDetourRatio = ratio;
-    return p;
-  };
-  SphereTrajPlanner unlimited(make(0.0));
-  unlimited.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
-  const PlanStats st = unlimited.planFromScratch(start);
-  CHECK(st.valid, "关闭绕行上限时反向起点规划有效 (len %.1f m)", st.length);
-
-  SphereTrajPlanner limited(make(1.0));
-  limited.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
-  const PlanStats capped = limited.planFromScratch(start);
-  const double direct = 1000.0 * angleBetween(ps, pg);
-  CHECK(st.length > direct + 2.0 * limited.params().spanLength,
-        "测试航路确实超过长度门槛 (len %.1f, limit %.1f)", st.length,
-        direct + 2.0 * limited.params().spanLength);
-  CHECK(!capped.valid && !limited.hasPlan(), "超过直达距离比例的候选被拒绝");
+  PlannerParams prm;
+  prm.R = 1000.0;
+  prm.kappaMax = 1.0 / 40.0;
+  prm.spanLength = 10.0;
+  prm.maxDetourRatio = 1.0;
+  SphereTrajPlanner planner(prm);
+  planner.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const PlanStats st = planner.planFromScratch(start);
+  const double limit = 1000.0 * angleBetween(ps, pg) + 2.0 * prm.spanLength;
+  CHECK(st.valid && st.length <= limit,
+        "大圆初值与兜底航路均满足绕行长度上限 (len %.1f, limit %.1f)", st.length, limit);
 }
 
-// 曲率变化率软罚：解析梯度、有效性、无硬上限、平滑效果。
+// 曲率变化率软罚：解析梯度、有效性、动态归一化、平滑效果。
 // 曲率总变化 TV = Σ|Δκ| 沿等参采样序列累计。
 static double kappaTotalVariation(const SphereSpline& c, int n, double R) {
   double tv = 0, kapPrev = 0;
@@ -319,16 +309,21 @@ static void testCurvatureVariation() {
   CHECK(tvK < tv0, "曲率变化罚：开启后曲率总变化下降 (TV %.3e -> %.3e, len +%.1f%%)",
         tv0, tvK, 100.0 * (sKr.length / s0r.length - 1.0));
 
-  // 无硬上限：把 kappaMax 收紧到远小于绕障所需曲率, 校验仍通过且 maxKappa 超过参考值
+  // 软约束：kappaMax 只改变曲率罚归一化，不拒绝峰值超过参考值的航路。
   PlannerParams tp = make(1e3);
   tp.kappaMax = 1.0 / 8.0e6;
-  tp.leadLength = 600e3;  // 避免 leadLength 自动值 = 1/kappaMax 过大
+  tp.leadLength = 600e3;
   SphereTrajPlanner plt(tp);
   plt.setObstacles(obs);
   plt.setGoal({pg, headingFromAzimuth(pg, 70.0), 0.0});
   const PlanStats stT = plt.planFromScratch(s0);
-  CHECK(stT.valid && stT.maxKappa > tp.kappaMax,
-        "无曲率硬上限：收紧参考曲率后仍有效 (maxKappa/kappaMax = %.2f)", stT.maxKappa / tp.kappaMax);
+  CHECK(stT.valid && plt.hasPlan(), "大圆初值在软曲率约束下生成有效航路");
+  CHECK(stT.maxKappa > tp.kappaMax,
+        "峰值曲率允许超过软归一化参考值 (maxKappa/kappaMax = %.2f)",
+        stT.maxKappa / tp.kappaMax);
+  plt.setKappaMax(0.0);
+  const PlanStats stRelaxed = plt.planFromScratch(s0);
+  CHECK(stRelaxed.valid && plt.hasPlan(), "动态关闭归一化后仍可生成航路");
 }
 
 int main() {
