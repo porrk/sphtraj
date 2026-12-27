@@ -1,26 +1,28 @@
 #pragma once
 // 简化版：球面中心投影 B 样条轨迹优化 + 切线图前端 + 每周期重规划。
-// 目标只有两个 —— 规避禁飞区、到达终点区域。无终端航向约束、无同伦守卫、
-// 无近端冻结、无曲率硬上限；曲率以软罚正则（幅值 + 变化率）。
+// 目标为规避禁飞区、到达终点区域并满足可选的航程相关转弯半径硬约束。
+// 无终端航向约束、无同伦守卫、无近端冻结；曲率支持软罚正则与硬剖面校验。
 //
 // 曲线：c(u) = Σ N_j(u) P_j（R^3 夹持三次 B 样条），γ = c/|c|。
 // 边界条件（构造式精确满足）：
 //   P0 = ps, P1 = ps + a_s hs                  → 起点航向精确（转向连续）
 //   ℓs·P2 = 3 a_s² κ0  (ℓs = ps × hs)           → 起点曲率 = 当前曲率（可选）
 //   P_{M+2} = pg；P_M、P_{M+1} 自由              → 终端航向由优化决定
-// 代价：J = wE·E + wB·B + wKv·Kv + wSp·Sp + wO·O + wR·Rad
+// 代价：J = wE·E + wB·B + wKv·Kv + wSp·Sp + wO·O + wR·Rad + wTurn·Turn
 //   E   = M ∫|γ'|² du / Lref²         （≥ (L/Lref)²，等号当且仅当匀速 → 最短且近似弧长参数化）
 //   B   = ∫ κ² ds / (κref² Lref)      （曲率幅值软罚：κref = kappaMax·R 仅作归一化尺度）
 //   Kv  = (1/M) Σ_q (Δκ_q/κref)²·(spanU/Δs_q)   （曲率变化率软罚：相邻采样点曲率差）
 //   Sp  = (1/M) ∫ max(0, 1 - |γ'|/smin)³ du     （参数速度下限，防尖点/打结）
 //   O   = (1/M) ∫ Σ_i max(0, (γ·n_i - cos r_i)/(sin r_i σ))³ du
 //   Rad = Σ (|P_j|² - 1)²             （消除径向冗余自由度）
+//   Turn = Σ max(|κ|/κlim(S) - 1, 0)² （可选航程硬剖面的优化引导，硬校验为准）
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -45,7 +47,32 @@ struct Obstacle {
   double radius = 0.0;
 };
 
+struct TurnRadiusProfile {
+  bool enabled = false;
+  double startRemaining = 0.0;
+  double startRadius = 0.0;
+  double endRemaining = 0.0;
+  double endRadius = 0.0;
+  double wExceed = 1e3;
+
+  double radiusAt(double remaining) const {
+    if (!enabled) return std::numeric_limits<double>::infinity();
+    const double t = clampd((remaining - endRemaining) / (startRemaining - endRemaining), 0.0, 1.0);
+    return endRadius + t * (startRadius - endRadius);
+  }
+
+  void validate() const {
+    if (!enabled) return;
+    if (!(startRemaining > endRemaining && endRemaining >= 0.0))
+      throw std::invalid_argument("turnRadius requires startRemaining > endRemaining >= 0");
+    if (!(startRadius >= endRadius && endRadius > 0.0))
+      throw std::invalid_argument("turnRadius requires startRadius >= endRadius > 0");
+    if (wExceed < 0.0) throw std::invalid_argument("turnRadius.wExceed must be >= 0");
+  }
+};
+
 struct PlannerParams {
+  TurnRadiusProfile turnRadius;
   // ---- 几何 ----
   double R = 1.0;             // 球半径（物理单位）
   double kappaMax = 1.0;      // 曲率软罚归一化尺度（1/物理长度），不是硬约束；
@@ -82,9 +109,10 @@ struct PlannerParams {
   // ---- 前端引导段（让初值满足起点航向）----
   double leadLength = -1;     // <0 自动 = 1/kappaMax
   // ---- 跟踪参考（前视点选取）----
-  double lookaheadRatio = 0.0;  // >0 时按剩余弧长比例选前视点：Ld = min(ratio*remaining, lookahead)
+  double lookaheadRatio = 0.0;  // (0,1] 按比例选前视点；其他值使用固定 lookahead
 
   void finalize() {
+    turnRadius.validate();
     if (frontEndExtraMargin < 0) frontEndExtraMargin = 0.5 * spanLength;
     if (obsScale < 0) obsScale = 0.2 * spanLength;
     if (stitchPosTol < 0) stitchPosTol = 0.5 * spanLength;
@@ -127,7 +155,8 @@ struct PlanStats {
   double cost = 0.0;
   double length = 0.0;          // 保留曲线的物理总长；没有保留曲线时为 0
   double minClearance = 0.0;    // 保留曲线受检段相对 radius+checkMargin 的间隔（物理）
-  double maxKappa = 0.0;        // 保留曲线受检段的最大物理曲率（统计上报，不设硬上限）
+  double maxKappa = 0.0;        // 保留曲线受检段的最大物理曲率（统计上报）
+  double maxKappaUtil = 0.0;    // 最大 |kappa|*r_min(remaining)，启用硬剖面时须 <= 1
   int spans = 0;
   bool stitched = false;
 };
@@ -138,6 +167,7 @@ class SphereTrajPlanner {
     bool ok = true;
     double minClearance = std::numeric_limits<double>::infinity();
     double maxKappa = 0.0;
+    double maxKappaUtil = 0.0;
     double minCnorm = std::numeric_limits<double>::infinity();
   };
 
@@ -275,6 +305,7 @@ class SphereTrajPlanner {
           st.length = curve_.length();
           st.minClearance = vKeep.minClearance;
           st.maxKappa = vKeep.maxKappa;
+          st.maxKappaUtil = vKeep.maxKappaUtil;
           st.spans = curve_.numSpans();
         } else {
           curve_ = SphereSpline{};
@@ -362,7 +393,7 @@ class SphereTrajPlanner {
     return r;
   }
 
-  // ---------------- 校验：碰撞（障碍半径 + checkMargin）、退化 ----------------
+  // -------- 校验：碰撞（radius+checkMargin）、退化、可选转弯半径硬剖面 --------
   Validation validate(const SphereSpline& sp, double u0) const {
     Validation v;
     if (!sp.valid()) {
@@ -384,13 +415,19 @@ class SphereTrajPlanner {
         const SphereSpline::Geom g = sp.geom(u);
         v.maxKappa = std::max(v.maxKappa, std::fabs(g.kappaU) / R);
         v.minCnorm = std::min(v.minCnorm, g.cnorm);
+        if (prm_.turnRadius.enabled) {
+          const double remaining = sp.length() - sp.sOfU(u);
+          const double util = std::fabs(g.kappaU) * prm_.turnRadius.radiusAt(remaining) / R;
+          v.maxKappaUtil = std::max(v.maxKappaUtil, util);
+        }
         for (const Obstacle& o : obs_) {
           const double clr = R * angleBetween(g.pos, o.center) - o.radius - prm_.checkMargin;
           v.minClearance = std::min(v.minClearance, clr);
         }
       }
     }
-    v.ok = v.minClearance >= 0.0 && v.minCnorm > 0.2;
+    v.ok = v.minClearance >= 0.0 && v.minCnorm > 0.2 &&
+           (!prm_.turnRadius.enabled || v.maxKappaUtil <= 1.0 + 1e-6);
     return v;
   }
 
@@ -454,7 +491,8 @@ class SphereTrajPlanner {
     const SampleTable* tab = nullptr;
     std::vector<CapOpt> caps;
     double LrefU = 1, kapRefU = 1, obsScaleU = 1, sMinU = 0;
-    double wE = 1, wB = 0, wKv = 0, wSp = 0, wO = 0, wR = 0;
+    double wE = 1, wB = 0, wKv = 0, wSp = 0, wO = 0, wR = 0, wTurn = 0;
+    std::vector<double> kapHardU;
   };
   struct SolveOut {
     std::vector<double> x;
@@ -635,6 +673,7 @@ class SphereTrajPlanner {
     const double aE0 = pb.wE * M / (pb.LrefU * pb.LrefU);
     const double aB0 = pb.wB / (pb.kapRefU * pb.kapRefU * pb.LrefU);
     const double aSp0 = pb.wSp / M, aO0 = pb.wO / M;
+    const double aTurn0 = pb.wTurn / M;
     std::vector<int>& nearIdx = bufNear_;
     for (int k = 0; k < M; ++k) {
       // 凸包性质：该 span 落在其 4 个控制点的包围球冠内 → 精确剔除远处障碍
@@ -666,6 +705,19 @@ class SphereTrajPlanner {
         sp[q] = gp.s;
         Vec3 gc, gc1, gc2;
         J += pointwiseTerm(c, c1, c2, gp, aE0 * w, aB0 * w, aSp0 * wp, pb.sMinU, gc, gc1, gc2);
+        if (aTurn0 > 0.0 && gp.ok) {
+          const double limit = pb.kapHardU[q];
+          const double excess = std::fabs(gp.kap) / limit - 1.0;
+          if (excess > 0.0) {
+            J += aTurn0 * wp * excess * excess;
+            const double gkap = 2.0 * aTurn0 * wp * excess / limit * (gp.kap >= 0.0 ? 1.0 : -1.0);
+            Vec3 hgc, hgc1, hgc2;
+            kapSGrad(c, c1, c2, c.cross(c1), gp, gkap, 0.0, hgc, hgc1, hgc2);
+            gc += hgc;
+            gc1 += hgc1;
+            gc2 += hgc2;
+          }
+        }
         if (!nearIdx.empty()) {
           const double r = c.norm();
           const Vec3 gam = c / r;
@@ -795,6 +847,16 @@ class SphereTrajPlanner {
       pb.caps.push_back(c);
     }
     pb.LrefU = std::max(LrefU, 1e-9);
+    if (prm_.turnRadius.enabled) {
+      pb.wTurn = prm_.turnRadius.wExceed;
+      pb.kapHardU.resize(pb.tab->u.size());
+      for (size_t q = 0; q < pb.tab->u.size(); ++q) {
+        const double remaining = std::max(pb.LrefU * (1.0 - pb.tab->u[q] / M), 0.0) * R;
+        pb.kapHardU[q] = R / prm_.turnRadius.radiusAt(remaining);
+      }
+      const double kapStart = pb.kapHardU.empty() ? kapRefU : pb.kapHardU.front();
+      b.kapS = clampd(b.kapS, -kapStart, kapStart);
+    }
     pb.kapRefU = kapRefU;
     pb.obsScaleU = prm_.obsScale / R;
     pb.sMinU = prm_.minSpeedFrac * pb.LrefU / M;
@@ -981,6 +1043,7 @@ class SphereTrajPlanner {
     st.length = sp.valid() ? sp.length() : 0.0;
     st.minClearance = sp.valid() ? v.minClearance : 0.0;
     st.maxKappa = sp.valid() ? v.maxKappa : 0.0;
+    st.maxKappaUtil = sp.valid() ? v.maxKappaUtil : 0.0;
     st.spans = sp.valid() ? sp.numSpans() : 0;
   }
 

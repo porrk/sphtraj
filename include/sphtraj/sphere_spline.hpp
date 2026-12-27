@@ -236,8 +236,8 @@ struct TrackingRef {
   double remaining = 0;         // 剩余弧长（物理）
 };
 
-// lookaheadRatio > 0 时按剩余弧长比例选前视点：Ld = min(lookaheadRatio*remaining, lookahead)，
-// 远场退化为固定前视，近场随剩余弧长按比例收缩，跟踪点平滑收敛到终点。
+// 0 < lookaheadRatio <= 1 时按剩余弧长比例选前视点：Ld = min(ratio*remaining, lookahead)，
+// 其他值使用固定前视距离。比例模式远场受 cap 限制，近场平滑收敛到终点。
 inline TrackingRef computeTrackingRef(const SphereSpline& sp, const Vec3& p, const Vec3& h, double uGuess,
                                       double lookahead, double lookaheadRatio = 0.0) {
   TrackingRef r;
@@ -253,7 +253,7 @@ inline TrackingRef computeTrackingRef(const SphereSpline& sp, const Vec3& p, con
   r.headingError = std::atan2(Tp.cross(h).dot(p), Tp.dot(h));
   r.kappaRef = g.kappaU / R;
   r.remaining = sp.length() - r.s;
-  const double Ld = (lookaheadRatio > 0.0)
+  const double Ld = (lookaheadRatio > 0.0 && lookaheadRatio <= 1.0)
                         ? std::min(lookaheadRatio * r.remaining, lookahead)
                         : lookahead;
   // 前视点超出终点时沿终点切向大圆外延（比例模式 Ld <= remaining，不会触发外延分支）

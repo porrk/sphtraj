@@ -56,6 +56,12 @@ int main(int argc, char** argv) {
   prm.checkMargin = 25000.0;     // 校验膨胀 25 km（给跟踪误差留余量）
   prm.pinStartCurvature = true;   // 起点曲率 = 飞行器当前曲率（转向指令跨周期连续）
   prm.wKappaVar = 1e3;            // 曲率变化率软罚
+  prm.turnRadius.enabled = true;
+  prm.turnRadius.startRemaining = 9500000.0;
+  prm.turnRadius.startRadius = rMinEntry;
+  prm.turnRadius.endRemaining = 0.0;
+  prm.turnRadius.endRadius = rMinTerm;
+  prm.turnRadius.wExceed = 1e3;
   SphereTrajPlanner planner(prm);
 
   const double R = prm.R;
@@ -74,9 +80,9 @@ int main(int argc, char** argv) {
 
   // ---------------- 从零规划 ----------------
   PlanStats st = planner.planFromScratch(start);
-  std::printf("[scratch] valid=%d  len=%.1f km  spans=%d  iters=%d  evals=%d  minClr=%.1f km  maxK=%.3e (ref %.3e)  %.2f ms\n",
+  std::printf("[scratch] valid=%d  len=%.1f km  spans=%d  iters=%d  evals=%d  minClr=%.1f km  maxK=%.3e (ref %.3e)  maxUtil=%.3f  %.2f ms\n",
               st.valid, st.length / 1000.0, st.spans, st.iters, st.evals, st.minClearance / 1000.0, st.maxKappa,
-              prm.kappaMax, st.solveMs);
+              prm.kappaMax, st.maxKappaUtil, st.solveMs);
   if (!st.valid) return 1;
   writeCurve(outDir + "/plan_initial.csv", planner.curve());
   {
@@ -103,6 +109,7 @@ int main(int argc, char** argv) {
   std::vector<double> times;
   long iterSum = 0, iterCnt = 0;
   double maxCross = 0, maxDK = 0, minClrDriven = 1e9, devAtEvent = 0, driven = 0, kapUtil = 0;
+  double maxKappaUtil = 0.0;
   std::vector<double> devs;  // 常规周期的相邻规划偏差
   int eventCycle = -1;
   FILE* ft = std::fopen((outDir + "/vehicle_track.csv").c_str(), "w");
@@ -111,8 +118,9 @@ int main(int argc, char** argv) {
   int cycle = 0;
   for (double t = 0.0; t < 2500.0; t += dt, ++cycle) {
     const double v = speedAt(t);
-    // 转弯半径线性减小：跟踪指令按飞行器当前能力限幅（planner 侧无曲率上限）
+    // QEGC 半径更新软归一化；跟踪指令按当前能力限幅；规划另有线性航程硬剖面。
     const double rMin = rMinAt(t), kapNow = 1.0 / rMin;
+    planner.setKappaMax(kapNow);
     const SurfaceState meas{p, h, kCmd};
 
     // 中途出现新禁飞区：放在当前路径前方 1500 km 处
@@ -142,6 +150,7 @@ int main(int argc, char** argv) {
     statusCount[toString(st.status)]++;
     times.push_back(st.solveMs);
     iterSum += st.iters; ++iterCnt;
+    maxKappaUtil = std::max(maxKappaUtil, st.maxKappaUtil);
     // 突现禁飞区当周期无论状态如何（Ok/FrontEndReplan）都写出新规划
     if (cycle == eventCycle || st.status == PlanStatus::FrontEndReplan)
       writeCurve(outDir + "/plan_after_dynamic.csv", planner.curve());
@@ -198,6 +207,7 @@ int main(int argc, char** argv) {
   std::printf("\nreplan cycles: %zu   solve time: mean %.3f ms, p50 %.3f, p99 %.3f, max %.3f\n", times.size(), mean,
               times[times.size() / 2], times[times.size() * 99 / 100], times.back());
   std::printf("mean L-BFGS iterations per replan: %.1f\n", double(iterSum) / std::max(1L, iterCnt));
+  std::printf("max turn-radius-profile utilization = %.6f\n", maxKappaUtil);
   for (const auto& kv : statusCount) std::printf("  status %-28s %d\n", kv.first.c_str(), kv.second);
   std::printf("turn-radius model: %.0f -> %.0f km linear (kappaLim %.3e -> %.3e 1/m), max kappa_cmd utilization = %.0f%%\n",
               rMinEntry / 1000.0, rMinTerm / 1000.0, 1.0 / rMinEntry, 1.0 / rMinTerm, 100.0 * kapUtil);

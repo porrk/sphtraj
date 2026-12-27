@@ -135,6 +135,14 @@ static void testTrackingRefModes() {
         "比例前视近场按剩余弧长收缩 (rem=%.3f, Ld=%.3f)", rNear.remaining, Ld1);
   CHECK(angleBetween(rNear.lookaheadPos, sp.pos(sp.uOfS(rNear.lookaheadS))) < 1e-12,
         "比例前视点落在曲线上");
+
+  const TrackingRef rFixedCap = computeTrackingRef(sp, p, h, u0, cap, 0.0);
+  for (const double invalidRatio : {-1.0, 1.5}) {
+    const TrackingRef rInvalid = computeTrackingRef(sp, p, h, u0, cap, invalidRatio);
+    CHECK(std::fabs(rInvalid.lookaheadS - rFixedCap.lookaheadS) < 1e-12 &&
+          angleBetween(rInvalid.lookaheadPos, rFixedCap.lookaheadPos) < 1e-12,
+          "范围外 ratio 使用固定前视 (ratio %.1f)", invalidRatio);
+  }
 }
 
 static void testPlannerBoundaryAndGradient() {
@@ -326,6 +334,104 @@ static void testCurvatureVariation() {
   CHECK(stRelaxed.valid && plt.hasPlan(), "动态关闭归一化后仍可生成航路");
 }
 
+static TurnRadiusProfile makeTurnProfile(double startRemaining, double startRadius,
+                                         double endRemaining, double endRadius,
+                                         double wExceed = 1e3) {
+  TurnRadiusProfile profile;
+  profile.enabled = true;
+  profile.startRemaining = startRemaining;
+  profile.startRadius = startRadius;
+  profile.endRemaining = endRemaining;
+  profile.endRadius = endRadius;
+  profile.wExceed = wExceed;
+  return profile;
+}
+
+static void testTurnRadiusProfile() {
+  PlannerParams model;
+  model.turnRadius = makeTurnProfile(9000.0, 8500.0, 0.0, 200.0);
+  SphereTrajPlanner modelPlanner(model);
+  CHECK(model.turnRadius.radiusAt(0.0) == 200.0 &&
+        model.turnRadius.radiusAt(9000.0) == 8500.0 &&
+        model.turnRadius.radiusAt(4500.0) == 4350.0,
+        "两点线性半径剖面");
+  CHECK(model.turnRadius.radiusAt(-100.0) == 200.0 &&
+        model.turnRadius.radiusAt(10000.0) == 8500.0,
+        "半径剖面端点夹持");
+
+  bool badRejected = false;
+  try {
+    PlannerParams bad;
+    bad.turnRadius = makeTurnProfile(100.0, 1000.0, 200.0, 500.0);
+    SphereTrajPlanner invalid(bad);
+  } catch (const std::invalid_argument&) {
+    badRejected = true;
+  }
+  CHECK(badRejected, "非法半径剖面端点被拒绝");
+
+  PlannerParams base;
+  base.R = 1000.0;
+  base.kappaMax = 1.0 / 40.0;
+  base.spanLength = 50.0;
+  base.optMargin = 10.0;
+  base.checkMargin = 4.0;
+  const Vec3 ps = fromLatLon(0, 0), pg = fromLatLon(30, 40);
+  const SurfaceState start{ps, headingFromAzimuth(ps, 30), 0.012};
+  const SurfaceState directStart{ps, projectTangent(pg, ps).normalized(), 0.0};
+  base.turnRadius = makeTurnProfile(2000.0, 1e12, 0.0, 1e12);
+  SphereTrajPlanner feasible(base);
+  feasible.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  PlanStats st = feasible.planFromScratch(directStart);
+  CHECK(st.valid && st.maxKappaUtil <= 1.0 + 1e-6,
+        "宽松硬剖面可采纳 (util %.3e)", st.maxKappaUtil);
+  st = feasible.replan(directStart, 0.0);
+  CHECK(st.valid && st.maxKappaUtil <= 1.0 + 1e-6,
+        "硬剖面周期重规划 (util %.3e)", st.maxKappaUtil);
+
+  const SphereSpline curved = randomSpline(6, 3);
+  SphereSpline curvedR;
+  curvedR.set(curved.numSpans(), curved.ctrl(), base.R);
+  PlannerParams varying = base;
+  varying.turnRadius = makeTurnProfile(1000.0, 1e-3, 0.0, 5e-4);
+  SphereTrajPlanner checker(varying);
+  const auto valid = checker.validate(curvedR, 0.0);
+  double expected = 0.0;
+  const double stepU = checker.params().checkStep / checker.params().R;
+  for (int k = 0; k < curvedR.numSpans(); ++k) {
+    const int n = std::max(2, static_cast<int>(std::ceil(curvedR.spanLengthU(k) / stepU)));
+    for (int i = 0; i <= n; ++i) {
+      const double u = k + double(i) / n;
+      const double remaining = curvedR.length() - curvedR.sOfU(u);
+      expected = std::max(expected, std::fabs(curvedR.geom(u).kappaU) *
+                          varying.turnRadius.radiusAt(remaining) / varying.R);
+    }
+  }
+  CHECK(valid.ok && expected > 0.0 && std::fabs(valid.maxKappaUtil - expected) < 1e-10,
+        "硬校验使用真实剩余弧长 (ok %d, util %.8f, expected %.8f, minC %.3f)",
+        valid.ok, valid.maxKappaUtil, expected, valid.minCnorm);
+
+  PlannerParams tight = base;
+  tight.turnRadius = makeTurnProfile(2000.0, 1e6, 0.0, 1e6, 0.0);
+  SphereTrajPlanner rejected(tight);
+  rejected.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const auto badValidation = rejected.validate(curvedR, 0.0);
+  CHECK(!badValidation.ok && badValidation.maxKappaUtil > 1.0,
+        "过紧硬剖面拒绝已有曲线 (util %.3e)", badValidation.maxKappaUtil);
+  PlannerParams impossible = base;
+  impossible.turnRadius = makeTurnProfile(2000.0, 1e12, 0.0, 1e12, 0.0);
+  SphereTrajPlanner impossiblePlanner(impossible);
+  impossiblePlanner.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const PlanStats badStats = impossiblePlanner.planFromScratch(start);
+  CHECK(!badStats.valid && !impossiblePlanner.hasPlan(), "过紧硬剖面不留下无效曲线");
+
+  PlannerParams gradient = base;
+  gradient.turnRadius = makeTurnProfile(2000.0, 2e5, 0.0, 2e5, 1e3);
+  SphereTrajPlanner grad(gradient);
+  grad.setGoal({pg, headingFromAzimuth(pg, 90), 0.0});
+  const double gerr = grad.gradientCheck(start, 13);
+  CHECK(gerr >= 0.0 && gerr < 1e-5, "激活超限罚的解析梯度 (rel %.1e)", gerr);
+}
+
 int main() {
   testQuadAndBasis();
   testGeometry();
@@ -336,6 +442,7 @@ int main() {
   testRetainedStatsAndEmptyCurve();
   testDetourLimit();
   testCurvatureVariation();
+  testTurnRadiusProfile();
   std::printf("\n%s (%d failures)\n", g_fail ? "SOME TESTS FAILED" : "ALL TESTS PASSED", g_fail);
   return g_fail ? 1 : 0;
 }
